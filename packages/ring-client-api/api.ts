@@ -1,5 +1,5 @@
 import type { RefreshTokenAuth, SessionOptions } from './rest-client.ts'
-import { clientApi, deviceApi, RingRestClient } from './rest-client.ts'
+import { appApi, clientApi, deviceApi, RingRestClient } from './rest-client.ts'
 import { Location } from './location.ts'
 import type {
   BaseStation,
@@ -126,6 +126,72 @@ export class RingApi extends Subscribed {
           break
       }
     })
+
+    // Fallback for shared/secondary accounts that receive a completely empty
+    // device directory from clients_api/ring_devices even though the account
+    // has full access to the location's devices via the app-api websocket
+    // (https://github.com/tsightler/ring-mqtt/issues/1095). Probe each
+    // location's websocket ticket for hub assets and synthesize minimal hub
+    // entries so alarm/smart-lighting discovery can proceed over the websocket.
+    if (
+      !doorbots.length &&
+      !chimes.length &&
+      !authorizedDoorbots.length &&
+      !stickupCams.length &&
+      !baseStations.length &&
+      !beamBridges.length &&
+      !otherDevices.length
+    ) {
+      try {
+        const rawLocations = await this.fetchRawLocations(),
+          { locationIds } = this.options,
+          probeLocations = Array.isArray(locationIds)
+            ? rawLocations.filter((l) => locationIds.includes(l.location_id))
+            : rawLocations
+        logError(
+          `ring_devices returned an empty device directory for this account. Probing ${probeLocations.length} location(s) for hub assets via websocket tickets (shared-account fallback)`,
+        )
+        await Promise.all(
+          probeLocations.map(async (location) => {
+            try {
+              const { assets } = await this.restClient.request<{
+                assets: { uuid: string; doorbotId: number; kind: string }[]
+              }>({
+                url: appApi(
+                  `clap/tickets?locationID=${location.location_id}&enableExtendedEmergencyCellUsage=true&requestedTransport=ws`,
+                ),
+              })
+              for (const asset of assets || []) {
+                const syntheticHub = {
+                  id: asset.doorbotId,
+                  location_id: location.location_id,
+                  kind: asset.kind,
+                  description: `${asset.kind} (discovered via websocket asset probe)`,
+                }
+                if (asset.kind.startsWith('beams_bridge')) {
+                  beamBridges.push(syntheticHub as unknown as BeamBridge)
+                } else {
+                  baseStations.push(syntheticHub as unknown as BaseStation)
+                }
+              }
+              if (assets?.length) {
+                logError(
+                  `Websocket asset probe found ${assets.length} hub(s) for location ${location.location_id}`,
+                )
+              }
+            } catch (e) {
+              logError(
+                `Websocket asset probe failed for location ${location.location_id}`,
+              )
+              logError(e)
+            }
+          }),
+        )
+      } catch (e) {
+        logError('Websocket asset probe failed')
+        logError(e)
+      }
+    }
 
     return {
       doorbots,
